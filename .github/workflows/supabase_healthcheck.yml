@@ -1,0 +1,62 @@
+name: Supabase Health Check
+
+# 목적
+# 1. Supabase 무료 플랜은 7일간 DB 활동이 적으면 프로젝트를 자동 일시정지한다.
+#    주 3회 실제 쿼리를 보내 일시정지를 예방한다.
+# 2. 상태 체크: DB 접속 실패 또는 최신 회차 데이터가 밀려 있으면 잡을 실패시켜
+#    GitHub 실패 알림 메일로 바로 알 수 있게 한다.
+
+on:
+  schedule:
+    # 월·수·금 오전 9:00 (KST) -> UTC 00:00
+    - cron: '0 0 * * 1,3,5'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  healthcheck:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Query Supabase (keep-alive + 상태 확인)
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          # 최신 추첨일이 이 일수보다 오래되면 동기화 누락으로 판단
+          MAX_STALE_DAYS: 8
+        run: |
+          set -u
+          BASE="${SUPABASE_URL%/}"
+          URL="$BASE/rest/v1/lotto_history?select=round,draw_date&order=round.desc&limit=1"
+
+          # 일시적 네트워크 오류 대비 최대 3회 재시도
+          for i in 1 2 3; do
+            HTTP=$(curl -sS -o body.json -w '%{http_code}' --max-time 20 "$URL" \
+              -H "apikey: $SUPABASE_SERVICE_ROLE_KEY" \
+              -H "Authorization: Bearer $SUPABASE_SERVICE_ROLE_KEY") && [ "$HTTP" = "200" ] && break
+            echo "시도 $i 실패 (HTTP=${HTTP:-none}), 30초 후 재시도..."
+            sleep 30
+          done
+
+          if [ "${HTTP:-}" != "200" ]; then
+            echo "::error::Supabase 응답 실패 (HTTP=${HTTP:-none}). 프로젝트 일시정지 여부를 대시보드에서 확인하세요."
+            cat body.json 2>/dev/null || true
+            exit 1
+          fi
+
+          ROUND=$(jq -r '.[0].round' body.json)
+          DRAW_DATE=$(jq -r '.[0].draw_date' body.json)
+          if [ -z "$ROUND" ] || [ "$ROUND" = "null" ]; then
+            echo "::error::lotto_history 테이블이 비어 있거나 응답 형식이 올바르지 않습니다."
+            cat body.json
+            exit 1
+          fi
+
+          AGE_DAYS=$(( ( $(date -u +%s) - $(date -u -d "$DRAW_DATE" +%s) ) / 86400 ))
+          echo "Supabase 정상 응답: 최신 제${ROUND}회 (${DRAW_DATE}, ${AGE_DAYS}일 전)"
+
+          if [ "$AGE_DAYS" -gt "$MAX_STALE_DAYS" ]; then
+            echo "::error::최신 회차가 ${AGE_DAYS}일 전 데이터입니다. 'Weekly Lotto Auto Update' 워크플로 실패 여부를 확인하세요."
+            exit 1
+          fi
